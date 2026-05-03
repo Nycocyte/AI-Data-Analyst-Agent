@@ -1,0 +1,281 @@
+!pip install google-generativeai streamlit pyngrok pandas matplotlib
+%%writefile app.py
+import streamlit as st
+import pandas as pd
+import matplotlib.pyplot as plt
+from groq import Groq
+import re
+import io
+import sys
+import base64
+
+# 🔐 Replace with your key
+client = Groq(api_key="Your Groq Api")
+
+st.set_page_config(page_title="AI Data Analyst", layout="wide")
+st.title("🤖 AI Data Analyst Agent")
+
+# 🧠 Memory
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+if "df" not in st.session_state:
+    st.session_state.df = None
+
+# ✅ NEW: Store all rendered outputs persistently
+if "outputs" not in st.session_state:
+    st.session_state.outputs = []  # list of dicts: {role, content, output_type, output_data}
+
+# 📂 Upload
+uploaded_file = st.file_uploader("Upload CSV or Excel", type=["csv", "xlsx"])
+
+if uploaded_file:
+    if uploaded_file.name.endswith(".csv"):
+        df = pd.read_csv(uploaded_file)
+    else:
+        df = pd.read_excel(uploaded_file)
+
+    # Normalize text columns
+    for col in df.select_dtypes(include="object").columns:
+        df[col] = df[col].astype(str).str.strip().str.lower()
+
+    st.session_state.df = df
+
+    st.subheader("📊 Data Preview")
+    st.dataframe(df.head())
+
+    st.write("### 🧾 Columns")
+    st.write(df.columns.tolist())
+
+
+# ✅ Helper: render a stored output entry
+def render_output(entry):
+    with st.chat_message(entry["role"]):
+        if entry["role"] == "user":
+            st.write(entry["content"])
+        else:
+            # Show the code
+            st.code(entry["content"], language="python")
+
+            # Re-render all result blocks for this turn
+            for block in entry.get("blocks", []):
+                btype = block["type"]
+                bdata = block["data"]
+
+                if btype == "dataframe":
+                    st.write("### 📌 Result")
+                    st.dataframe(pd.DataFrame(bdata["data"], columns=bdata["columns"]),
+                                 use_container_width=True)
+
+                elif btype == "scalar":
+                    st.write("### 📌 Result")
+                    st.dataframe(pd.DataFrame([{"Result": bdata}]), use_container_width=True)
+
+                elif btype == "figure":
+                    # Decode base64 PNG and display
+                    img_bytes = base64.b64decode(bdata)
+                    st.image(img_bytes)
+
+                elif btype == "warning":
+                    st.warning(bdata)
+
+                elif btype == "error":
+                    st.error(bdata)
+
+
+# ✅ Re-render ALL previous outputs on every rerun
+for entry in st.session_state.outputs:
+    render_output(entry)
+
+
+# 💬 Input
+query = st.chat_input("Ask anything about your data...")
+
+if query and st.session_state.df is not None:
+    df = st.session_state.df
+
+    # Save user message
+    user_entry = {"role": "user", "content": query, "blocks": []}
+    st.session_state.outputs.append(user_entry)
+
+    with st.chat_message("user"):
+        st.write(query)
+
+    # 🔥 Prompt
+    prompt = f"""
+You are an expert Python data analyst.
+
+STRICT RULES:
+- Return ONLY executable Python code, no explanation
+- DO NOT import anything — pandas (pd), matplotlib (plt) are already available
+- The dataframe is already loaded as `df`
+- ALWAYS store your final answer in a variable called `result`
+- DO NOT call st.write(), print(), or display() — just set `result`
+- For charts: create fig, ax = plt.subplots() and plot using ax; do NOT call st.pyplot()
+- result can be a string, number, list, or DataFrame (keep DataFrames under 100 rows)
+
+Columns available: {list(df.columns)}
+
+Sample data (first 3 rows):
+{df.head(3).to_string()}
+
+User query: {query}
+"""
+
+    with st.chat_message("assistant"):
+        with st.spinner("🤖 Thinking..."):
+
+            response = client.chat.completions.create(
+                model="llama-3.3-70b-versatile",
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.1
+            )
+
+            code = response.choices[0].message.content
+
+            # 🧹 Clean markdown fences
+            code = re.sub(r"```python", "", code)
+            code = re.sub(r"```", "", code)
+            code = code.strip()
+
+            # 🚫 Remove any st.write / print lines
+            cleaned_lines = []
+            for line in code.split("\n"):
+                if re.match(r"^\s*(st\.|print\()", line):
+                    match = re.search(r"st\.write\((.+)\)", line)
+                    if match and "result" not in line:
+                        cleaned_lines.append(f"result = {match.group(1)}")
+                else:
+                    cleaned_lines.append(line)
+            code = "\n".join(cleaned_lines)
+
+            st.code(code, language="python")
+
+            # 🔒 Safety filter
+            blocked = ["import os", "os.system", "subprocess", "eval(", "exec(", "__import__"]
+            if any(b in code for b in blocked):
+                st.error("⚠️ Unsafe code detected!")
+                st.session_state.outputs.append({
+                    "role": "assistant", "content": code,
+                    "blocks": [{"type": "error", "data": "⚠️ Unsafe code detected!"}]
+                })
+                st.stop()
+
+            # ✅ This assistant entry will collect blocks for persistence
+            assistant_entry = {"role": "assistant", "content": code, "blocks": []}
+
+            try:
+                old_stdout = sys.stdout
+                sys.stdout = buffer = io.StringIO()
+
+                local_env = {"df": df.copy(), "pd": pd, "plt": plt}
+                exec(code, local_env)
+
+                sys.stdout = old_stdout
+                stdout_output = buffer.getvalue()
+
+                displayed = False
+
+                # ✅ Helper to convert any result_val to a DataFrame dict for storage
+                def result_to_df_block(result_val):
+                    if isinstance(result_val, pd.DataFrame):
+                        rdf = result_val.reset_index(drop=True)
+                    elif isinstance(result_val, pd.Series):
+                        rdf = result_val.reset_index().rename(
+                            columns={"index": "Category", result_val.name or 0: "Value"})
+                    elif isinstance(result_val, dict):
+                        rdf = pd.DataFrame(list(result_val.items()), columns=["Category", "Value"])
+                    elif isinstance(result_val, list):
+                        if len(result_val) > 0 and isinstance(result_val[0], dict):
+                            rdf = pd.DataFrame(result_val)
+                        else:
+                            rdf = pd.DataFrame(result_val, columns=["Value"])
+                    elif isinstance(result_val, (int, float)):
+                        rdf = pd.DataFrame([{"Result": result_val}])
+                    else:
+                        rdf = pd.DataFrame([{"Result": str(result_val)}])
+                    return {"data": rdf.values.tolist(), "columns": rdf.columns.tolist()}
+
+                # ✅ Show `result`
+                if "result" in local_env:
+                    result_val = local_env["result"]
+                    st.write("### 📌 Result")
+                    df_block = result_to_df_block(result_val)
+                    st.dataframe(pd.DataFrame(df_block["data"], columns=df_block["columns"]),
+                                 use_container_width=True)
+                    assistant_entry["blocks"].append({"type": "dataframe", "data": df_block})
+                    displayed = True
+
+                # ✅ Show figure — save as base64 PNG for persistence
+                if "fig" in local_env:
+                    fig = local_env["fig"]
+                    buf = io.BytesIO()
+                    fig.savefig(buf, format="png", bbox_inches="tight")
+                    buf.seek(0)
+                    img_b64 = base64.b64encode(buf.read()).decode("utf-8")
+                    plt.close(fig)
+                    st.image(base64.b64decode(img_b64))
+                    assistant_entry["blocks"].append({"type": "figure", "data": img_b64})
+                    displayed = True
+
+                # ✅ Captured stdout fallback
+                if not displayed and stdout_output.strip():
+                    st.write("### 📌 Result")
+                    lines = [l for l in stdout_output.strip().split("\n") if l.strip()]
+                    rdf = pd.DataFrame(lines, columns=["Output"])
+                    st.dataframe(rdf, use_container_width=True)
+                    df_block = {"data": rdf.values.tolist(), "columns": rdf.columns.tolist()}
+                    assistant_entry["blocks"].append({"type": "dataframe", "data": df_block})
+                    displayed = True
+
+                # ✅ Smart last-line eval fallback
+                if not displayed:
+                    try:
+                        last_line = code.strip().split("\n")[-1]
+                        skip_prefixes = ["st.", "plt.", "for ", "if ", "while ",
+                                         "import ", "result", "#", "def ", "class "]
+                        if not any(last_line.startswith(k) for k in skip_prefixes):
+                            result = eval(last_line, {"df": df, "pd": pd})
+                            st.write("### 📌 Result")
+                            df_block = result_to_df_block(result)
+                            st.dataframe(pd.DataFrame(df_block["data"], columns=df_block["columns"]),
+                                         use_container_width=True)
+                            assistant_entry["blocks"].append({"type": "dataframe", "data": df_block})
+                            displayed = True
+                    except Exception:
+                        pass
+
+                # ✅ Any small DataFrame/Series in local_env
+                if not displayed:
+                    for var, val in local_env.items():
+                        if var in ("df", "pd", "plt"):
+                            continue
+                        if isinstance(val, (pd.DataFrame, pd.Series)) and len(val) < 100:
+                            st.write("### 📌 Result")
+                            rdf = val if isinstance(val, pd.DataFrame) else val.reset_index()
+                            st.dataframe(rdf, use_container_width=True)
+                            df_block = {"data": rdf.values.tolist(), "columns": rdf.columns.tolist()}
+                            assistant_entry["blocks"].append({"type": "dataframe", "data": df_block})
+                            displayed = True
+                            break
+
+                if not displayed:
+                    msg = "⚠️ No output detected. Try rephrasing your query."
+                    st.warning(msg)
+                    assistant_entry["blocks"].append({"type": "warning", "data": msg})
+
+            except Exception as e:
+                sys.stdout = old_stdout
+                err_msg = f"❌ Execution error: {e}"
+                st.error(err_msg) 
+                st.info("💡 Try using exact column names or a simpler query.")
+                assistant_entry["blocks"].append({"type": "error", "data": err_msg})
+
+            # ✅ Save this turn's outputs for future reruns
+            st.session_state.outputs.append(assistant_entry)
+            from pyngrok import ngrok
+            ngrok.set_auth_token("Ngroq Auth token")
+            ngrok.kill()
+            !streamlit run app.py &>/dev/null &
+            public_url = ngrok.connect(8501)
+            print(public_url)
